@@ -145,11 +145,30 @@ class MemorySystem:
             
             if query.wuxing_filter:
                 results = [m for m in results if m.wuxing_attribute == query.wuxing_filter]
+
+            if query.user_id:
+                results = [
+                    item for item in results
+                    if str((item.context or {}).get("user_id") or "") == query.user_id
+                ]
             
             if query.limit > 0:
                 results = results[:query.limit]
             
             return results
+
+    async def recent_for_user(self, user_id: str, limit: int = 2) -> List[MemoryNode]:
+        """该用户最近写入的记忆。不按关键词过滤，用来接上自己的上一句。"""
+        async with self._lock:
+            self._sync_from_db()
+            matched = [
+                memory for memory in self._memory_index.values()
+                if str((memory.context or {}).get("user_id") or "") == user_id
+            ]
+            matched.sort(key=lambda item: (item.created_at, item.memory_id), reverse=True)
+            if limit > 0:
+                return matched[:limit]
+            return matched
     
     async def associate(
         self,

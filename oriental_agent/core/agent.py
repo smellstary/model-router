@@ -4,6 +4,7 @@ Main Oriental Wisdom Agent - Core System Integration
 """
 
 import asyncio
+import logging
 import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -30,6 +31,9 @@ from core.metaphor_invariants import (
     apply_consciousness_routing,
     infer_consciousness_activations,
 )
+from evolution.cultivation import CultivationProgress
+
+logger = logging.getLogger(__name__)
 
 
 # ============ 数据类 ============
@@ -76,57 +80,79 @@ _KEYWORD_DICT: Dict[str, List[str]] = {
 }
 
 
+def _normalize_user_id(user_id: Optional[Any]) -> str:
+    """对话用户标识。空值归到 anonymous，避免把不同请求写进同一条无名记忆。"""
+    text = str(user_id if user_id is not None else "anonymous").strip()
+    text = re.sub(r"\s+", " ", text)
+    if not text:
+        return "anonymous"
+    return text[:64]
+
+
 def _extract_chinese_keywords(text: str, top_n: int = 8) -> List[str]:
     """
-    中文关键词提取：字符 n-gram + 词典匹配，无需依赖 jieba。
-    思路：2-gram/3-gram 作为基础，再用词典补全，去重取前 N。
+    中文关键词：词典主题词优先，其次整段 2–4 字。
+    不再把每个重叠字片都送去检索，避免「想投」「资1」这类碎片命中无关记忆。
     """
     text = text.strip()
     if not text:
         return []
 
-    # 1. 英文/数字词直接 split
-    english_words = re.findall(r'[a-zA-Z]{2,}', text)
-
-    # 2. 中文字符 2/3/4-gram 提取
-    chinese_chars = re.findall(r'[\u4e00-\u9fff]+', text)
-    ngrams: List[str] = []
-    for chunk in chinese_chars:
-        for n in (2, 3, 4):
-            for i in range(len(chunk) - n + 1):
-                ngrams.append(chunk[i:i + n])
-
-    # 3. 词典匹配
-    dict_matches: List[str] = []
-    for key, expansions in _KEYWORD_DICT.items():
-        if any(k in text for k in [key] + expansions[:2]):
-            dict_matches.append(key)
-
-    # 4. 加权去重
     scored: Dict[str, int] = {}
-    for g in ngrams:
-        scored[g] = scored.get(g, 0) + 1
-    for w in english_words:
-        scored[w] = scored.get(w, 0) + 2
-    for d in dict_matches:
-        scored[d] = scored.get(d, 0) + 3  # 词典词权重最高
+    for word in re.findall(r"[a-zA-Z]{2,}", text):
+        token = word.lower()
+        scored[token] = scored.get(token, 0) + 2
 
-    # 过滤掉包含标点或过短的 gram
-    items = sorted(scored.items(), key=lambda x: -x[1])
+    dictionary_hits: List[str] = []
+    for key, expansions in _KEYWORD_DICT.items():
+        terms = [key] + [item for item in expansions if item]
+        if any(term in text for term in terms):
+            dictionary_hits.append(key)
+            scored[key] = scored.get(key, 0) + 5
+
+    for chunk in re.findall(r"[\u4e00-\u9fff]+", text):
+        if 2 <= len(chunk) <= 4:
+            scored[chunk] = scored.get(chunk, 0) + 2
+            continue
+        if any(term in chunk for term in dictionary_hits):
+            continue
+        head = chunk[:4]
+        tail = chunk[-4:]
+        scored[head] = scored.get(head, 0) + 1
+        if tail != head:
+            scored[tail] = scored.get(tail, 0) + 1
+
+    items = sorted(scored.items(), key=lambda item: (-item[1], -len(item[0]), item[0]))
     result: List[str] = []
-    seen = set()
-    for kw, _ in items:
-        if kw in seen:
+    for keyword, _score in items:
+        if any(keyword in kept or kept in keyword for kept in result):
             continue
-        # 跳过完全被已收录词包含的 gram（如 "商业" 和 "商业模式" 同时出现时保留后者）
-        if any(kw in r or r in kw for r in result):
-            continue
-        result.append(kw)
-        seen.add(kw)
+        result.append(keyword)
         if len(result) >= top_n:
             break
-
     return result
+
+
+def _hexagram_name_from_prediction(pred: Any) -> str:
+    """从综合预测结果里取出卦名。卦名在子预测的 result 里，不在顶层。"""
+    result = getattr(pred, "result", None)
+    if not isinstance(result, dict):
+        return ""
+    direct = result.get("hexagram")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    for item in result.get("predictions") or []:
+        if not isinstance(item, dict):
+            continue
+        nested = item.get("hexagram")
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip()
+        inner = item.get("result")
+        if isinstance(inner, dict):
+            nested = inner.get("hexagram")
+            if isinstance(nested, str) and nested.strip():
+                return nested.strip()
+    return ""
 
 
 def _detect_intent(text: str) -> List[Tuple[str, float]]:
@@ -183,6 +209,8 @@ class OrientalWisdomAgent:
 
         # 预测引擎（主对话里直接调用）
         self._prediction_engine = PredictionEngine()
+        # 修炼进度用默认值，不在对话里随机突破。
+        self.cultivation_progress = CultivationProgress()
 
         self.status = "initialized"
         self.start_time: Optional[datetime] = None
@@ -225,9 +253,10 @@ class OrientalWisdomAgent:
 
     # ============ 主对话处理 ============
 
-    async def process(self, input_data: Any) -> AgentResponse:
-        """处理输入 - 多意图路由 + 子系统真正参与"""
+    async def process(self, input_data: Any, user_id: Optional[Any] = None) -> AgentResponse:
+        """处理输入 - 多意图路由 + 子系统真正参与。user_id 只看见自己的记忆。"""
         self.cycle_count += 1
+        speaker = _normalize_user_id(user_id)
 
         response_text = ""
         actions_taken: List[Dict[str, Any]] = []
@@ -280,15 +309,18 @@ class OrientalWisdomAgent:
                     'primary_intent': primary_intent,
                     'detected_intents': detected_intents[:3],
                     'light_path': True,
+                    'user_id': speaker,
                 },
             )
 
         # 2. 感知系统
         perception = self.perception_system.perceive(SenseType.MENTAL, {'thought': text})
 
-        # 3. 中文关键词记忆检索
-        query = self._create_memory_query(text)
+        # 3. 只检索这个用户自己的记忆，并带上最近两轮，供回复引用。
+        query = self._create_memory_query(text, speaker)
         relevant_memories = await self.memory_system.retrieve(query)
+        recent_memories = await self.memory_system.recent_for_user(speaker, limit=2)
+        memory_note = self._format_memory_note(recent_memories, relevant_memories)
 
         # 4. 根据意图调用对应子系统
         thinking_context = ThinkingContext(
@@ -298,26 +330,36 @@ class OrientalWisdomAgent:
             relevant_memories=relevant_memories
         )
 
-        # 商道和预测只走主意图，避免一句多意图把子系统全部跑一遍。
+        # 商道、预测、养生、修炼、情绪、人际只走主意图。
         if primary_conf >= 0.6:
-            result = self._dispatch_intent(primary_intent, text)
+            result = await self._dispatch_intent(primary_intent, text)
             if result:
-                sub_responses.append(result)
-                actions_taken.append({
+                if result.get("text"):
+                    sub_responses.append(result["text"])
+                action = {
                     'intent': primary_intent,
                     'confidence': primary_conf,
                     'action': primary_intent,
-                })
+                }
+                if result.get("prediction_result"):
+                    action["prediction_result"] = result["prediction_result"]
+                actions_taken.append(action)
 
         # 5. 三教融合思考（所有场景都做，保证哲学底色）
         thinking_result = await self.thinking_system.analyze(thinking_context)
 
-        # 6. 存储记忆
+        # 6. 存储记忆。用户原话和回复分开记，都带上 user_id。
+        memory_type = self._pick_memory_hexagram(primary_intent)
         memory_id = await self.memory_system.store(
             content=text,
-            memory_type=self._pick_memory_hexagram(primary_intent),
+            memory_type=memory_type,
             layer=MemoryLayer.HUMAN,
-            context={'cycle': self.cycle_count, 'intent': primary_intent}
+            context={
+                'cycle': self.cycle_count,
+                'intent': primary_intent,
+                'user_id': speaker,
+                'role': 'user',
+            }
         )
         memory_updates.append(memory_id)
 
@@ -328,8 +370,22 @@ class OrientalWisdomAgent:
             'activity_level': 'thinking' if thinking_result.confidence > 0.6 else 'resting'
         })
 
-        # 8. 整合最终响应
-        response_text = self._generate_response(text, thinking_result, sub_responses, detected_intents)
+        # 8. 整合最终响应，再把回复写入该用户自己的记忆。
+        response_text = self._generate_response(
+            text, thinking_result, sub_responses, detected_intents, memory_note
+        )
+        reply_id = await self.memory_system.store(
+            content=response_text[:500],
+            memory_type=memory_type,
+            layer=MemoryLayer.HUMAN,
+            context={
+                'cycle': self.cycle_count,
+                'intent': primary_intent,
+                'user_id': speaker,
+                'role': 'assistant',
+            }
+        )
+        memory_updates.append(reply_id)
 
         state_changes = {
             'cycle': self.cycle_count,
@@ -339,6 +395,7 @@ class OrientalWisdomAgent:
             'thinking_confidence': thinking_result.confidence,
             'philosophy_contributions': thinking_result.philosophy_contributions,
             'sub_systems_invoked': [a['intent'] for a in actions_taken],
+            'user_id': speaker,
         }
 
         return AgentResponse(
@@ -348,8 +405,8 @@ class OrientalWisdomAgent:
             state_changes=state_changes
         )
 
-    def _create_memory_query(self, input_data: str):
-        """创建记忆查询 - 中文关键词 n-gram + 词典扩展"""
+    def _create_memory_query(self, input_data: str, user_id: Optional[str] = None):
+        """创建记忆查询 - 词典主题词优先，并限定到当前用户。"""
         from core.types import MemoryQuery, QueryType
         keywords = _extract_chinese_keywords(input_data)
         if not keywords:
@@ -357,8 +414,38 @@ class OrientalWisdomAgent:
         return MemoryQuery(
             query_type=QueryType.KEYWORD,
             keywords=keywords,
-            limit=10
+            limit=10,
+            user_id=user_id,
         )
+
+    def _format_memory_note(self, recent: List[Any], matched: List[Any]) -> str:
+        """把该用户自己的记忆写成回复里的一行。关键词命中优先，并先引用用户原话。"""
+        ordered: List[Any] = []
+        seen = set()
+        for memory in list(matched) + list(recent):
+            memory_id = getattr(memory, "memory_id", None)
+            if memory_id in seen:
+                continue
+            if memory_id is not None:
+                seen.add(memory_id)
+            ordered.append(memory)
+
+        def _role(memory: Any) -> str:
+            context = getattr(memory, "context", None) or {}
+            return str(context.get("role") or "")
+
+        ordered.sort(key=lambda memory: 0 if _role(memory) == "user" else 1)
+        lines: List[str] = []
+        for memory in ordered:
+            content = str(getattr(memory, "content", "")).replace("\n", " ").strip()
+            if not content:
+                continue
+            lines.append(content[:40])
+            if len(lines) >= 2:
+                break
+        if not lines:
+            return ""
+        return "相关记忆：" + "；".join(lines)
 
     def _generate_options(self, input_data: str) -> List[str]:
         """生成可选策略 - 基于意图的动态启发式"""
@@ -443,73 +530,162 @@ class OrientalWisdomAgent:
 
     # ============ 意图分发 ============
 
-    def _dispatch_intent(self, intent: str, text: str) -> Optional[str]:
-        """根据意图调用子系统，返回该子系统的输出片段字符串"""
+    async def _dispatch_intent(self, intent: str, text: str) -> Optional[Dict[str, Any]]:
+        """根据意图调用子系统，返回回复片段和可选的结构化结果。"""
         try:
             if intent == 'commercial_opportunity':
                 result = self.commercial_agent.analyze_opportunity({'query': text})
                 if isinstance(result, dict):
                     if result.get('data_status') == '数据不足':
-                        return f"📊 商道洞察：{result.get('message') or '数据不足'}"
+                        return {"text": f"📊 商道洞察：{result.get('message') or '数据不足'}"}
                     opp_type = result.get('opportunity_type', '商机分析')
                     score = result.get('market_score', result.get('feasibility', 0))
-                    return f"📊 商道洞察：{opp_type}，机会评分 {score:.2f}" if isinstance(score, (int, float)) else f"📊 商道洞察：{opp_type}"
+                    if isinstance(score, (int, float)):
+                        return {"text": f"📊 商道洞察：{opp_type}，机会评分 {score:.2f}"}
+                    return {"text": f"📊 商道洞察：{opp_type}"}
                 return None
 
             elif intent == 'investment':
                 result = self.commercial_agent.analyze_investment({'query': text})
                 if isinstance(result, dict):
                     if result.get('error'):
-                        return f"💰 投资分析：{result['error']}"
+                        return {"text": f"💰 投资分析：{result['error']}"}
                     warnings = result.get('warnings') or []
                     if warnings:
                         advice = result.get('recommendation') or '；'.join(warnings)
-                        return f"💰 投资分析：{advice}"
+                        return {"text": f"💰 投资分析：{advice}"}
                     ir = result.get('roi', 0)
                     risk = result.get('risk_level', '')
                     if isinstance(ir, (int, float)):
-                        return f"💰 投资分析：ROI {ir:.2%}，风险等级 {risk}".strip()
-                    return f"💰 投资分析：风险等级 {risk}".strip()
+                        return {"text": f"💰 投资分析：ROI {ir:.2%}，风险等级 {risk}".strip()}
+                    return {"text": f"💰 投资分析：风险等级 {risk}".strip()}
                 return None
 
             elif intent == 'strategy':
                 result = self.commercial_agent.formulate_strategy({'query': text})
                 if isinstance(result, dict):
                     direction = result.get('strategic_direction', '战略方向')
-                    return f"🎯 战略建议：{direction}"
+                    return {"text": f"🎯 战略建议：{direction}"}
                 return None
 
             elif intent == 'competition':
                 result = self.commercial_agent.analyze_competition({'query': text}, None)
                 if isinstance(result, dict):
                     intensity = result.get('competition_intensity', '')
-                    return f"⚔️ 竞争分析：{intensity}" if intensity else None
+                    return {"text": f"⚔️ 竞争分析：{intensity}"} if intensity else None
                 return None
 
             elif intent == 'prediction':
-                # 直接走 PredictionEngine（易经 + 梅花 + 五行 + 干支综合）
                 pred = self._prediction_engine.predict(text)
-                # 综合预测 result 是 ensemble dict，hexagram 在第一个子预测里
-                hex_name = ''
-                if isinstance(pred.result, dict):
-                    sub_preds = pred.result.get('predictions', [])
-                    if sub_preds and isinstance(sub_preds[0], dict):
-                        hex_name = sub_preds[0].get('hexagram', '')
+                hex_name = _hexagram_name_from_prediction(pred) or "起卦推演"
                 conf = pred.confidence
-                prob = pred.probability
-                interp = pred.interpretation or ''
-                return f"🔮 预测推演：{hex_name or '起卦推演'}，置信度 {conf:.2f}，综合概率 {prob:.2f}。{interp}"
+                interp = pred.interpretation or ""
+                disclaimer = pred.heuristic_disclaimer or "这是问句哈希得到的启发式参考，不是测算概率。"
+                reply = (
+                    f"🔮 预测推演：{hex_name}。"
+                    f"启发式参考分 {conf:.2f}（同一问句稳定，不是测算概率）。{interp}"
+                )
+                if disclaimer not in reply:
+                    reply = f"{reply}\n{disclaimer}"
+                return {
+                    "text": reply,
+                    "prediction_result": {
+                        "hexagram": hex_name,
+                        "heuristic": True,
+                        "confidence": conf,
+                        "probability": pred.probability,
+                    },
+                }
+
+            elif intent == 'body_health':
+                return {"text": await self._reply_body()}
+
+            elif intent == 'cultivation':
+                return {"text": self._reply_cultivation()}
+
+            elif intent == 'emotion_support':
+                return {"text": self._reply_emotion(text)}
+
+            elif intent == 'relationship':
+                return {"text": self._reply_relationship(text)}
 
             elif intent == 'introduce_self':
-                return None  # 走 _generate_response 主路径
+                return None
 
         except Exception as e:
-            # 子系统异常不影响主对话，只记日志（上层统一处理）
-            import logging
-            logging.getLogger(__name__).warning(f"dispatch intent {intent} error: {e}")
+            logger.warning("dispatch intent %s error: %s", intent, e)
             return None
 
         return None
+
+    async def _reply_body(self) -> str:
+        """把人体映射的当前状态写进回复，并标明不是医疗诊断。"""
+        state = await self.body_system.get_system_state()
+        vitality = float(state.get("vitality") or 0)
+        organs = state.get("organ_health") or {}
+        overall = float(organs.get("overall") or 0) if isinstance(organs, dict) else 0.0
+        blockages = state.get("meridian_blockages") or []
+        if blockages:
+            names = "、".join(
+                str(item.get("meridian") or "")
+                for item in blockages[:3]
+                if isinstance(item, dict)
+            )
+            extra = f"隐喻堵塞：{names}。" if names else "隐喻模型标出了堵塞。"
+        else:
+            extra = "当前隐喻模型没有标出堵塞。"
+        return (
+            f"🌿 养生参照：活力 {vitality:.2f}，脏腑综合 {overall:.2f}。{extra}"
+            "这是内部隐喻状态，不是医疗诊断。"
+        )
+
+    def _reply_cultivation(self) -> str:
+        progress = self.cultivation_progress
+        return (
+            f"🧘 修炼参照：{progress.current_level.value}，"
+            f"方法 {progress.cultivation_method.value}，"
+            f"本阶进度 {progress.progress_percentage:.0f}%。"
+            "这是内部修炼状态，不是现实功法指导。"
+        )
+
+    def _reply_emotion(self, text: str) -> str:
+        cues = [
+            word for word in ("焦虑", "压力", "抑郁", "崩溃", "痛苦", "难受", "不开心")
+            if word in text
+        ]
+        rhythm = self.body_system.heart_system.check_rhythm()
+        shown = "、".join(cues) if cues else "情绪波动"
+        status = rhythm.get("status", "正常")
+        return (
+            f"💛 情绪支持：识别到{shown}。隐喻心律状态 {status}。"
+            "这不是临床诊断。如果只想先稳住，把最具体的一件事写出来即可。"
+        )
+
+    def _reply_relationship(self, text: str) -> str:
+        if any(word in text for word in ("家", "父母", "孩子", "家人")):
+            relationship_type = "family"
+        elif any(word in text for word in ("同事", "工作", "客户", "合伙")):
+            relationship_type = "professional"
+        else:
+            relationship_type = "society"
+        result = self.thinking_system.ethical_system.evaluate_social_relationship(
+            relationship_type,
+            text,
+            {"situation": text},
+        )
+        labels = {
+            "family": "家庭",
+            "professional": "共事",
+            "society": "社会",
+        }
+        norms = "、".join(result.get("relevant_norms") or [])
+        health = result.get("relationship_health")
+        health_text = getattr(health, "value", str(health or ""))
+        shown = labels.get(relationship_type, "社会")
+        return (
+            f"🤝 人际：按{shown}关系看，相关规范 {norms or '礼'}。"
+            f"伦理判断：{health_text}。先把双方各自要守的一件事说清楚。"
+        )
 
     # ============ 响应生成 ============
 
@@ -518,7 +694,8 @@ class OrientalWisdomAgent:
         original_input: str,
         thinking_result,
         sub_responses: List[str],
-        intents: List[Tuple[str, float]]
+        intents: List[Tuple[str, float]],
+        memory_note: str = "",
     ) -> str:
         """融合多来源输出生成最终回答"""
         primary_intent = intents[0][0] if intents else 'wisdom_advice'
@@ -571,6 +748,9 @@ class OrientalWisdomAgent:
             if sr:
                 parts.append(sr)
 
+        if memory_note:
+            parts.append(memory_note)
+
         # 思考层结论
         insight_line = f"思考洞察：{dialectical_insight}" if dialectical_insight else None
         harmony_line = f"合道程度：{harmony_with_tao:.2f}"
@@ -610,7 +790,7 @@ class OrientalWisdomAgent:
             except asyncio.CancelledError:
                 break
             except Exception:
-                pass
+                logger.exception("主循环本轮失败，下一轮继续")
 
     async def get_state(self) -> AgentState:
         """获取状态"""
