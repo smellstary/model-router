@@ -10,3 +10,5 @@ uploads/
 .mypy_cache/
 data/*.sqlite
 data/*.sqlite-journal
+data/*.sqlite-wal
+data/*.sqlite-shm

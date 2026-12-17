@@ -203,6 +203,7 @@ class MemoryQuery:
     time_range: Optional[Tuple[datetime, datetime]] = None
     wuxing_filter: Optional[WuxingType] = None
     limit: int = 10
+    user_id: Optional[str] = None
 
 
 @dataclass

@@ -15,9 +15,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any
 from dataclasses import is_dataclass, fields
-import time
 import logging
-from collections import defaultdict
 import threading
 
 from core.agent import OrientalWisdomAgent
@@ -49,57 +47,31 @@ logger = logging.getLogger(__name__)
 # 导入阶段不强制认证，方便测试收集；__main__ 启动时 require_auth=True。
 _LOADED_CONFIG = load_config(require_auth=False)
 SECURITY_CONFIG = _LOADED_CONFIG['security']
+_sqlite_rate_limiter = None
 
-rate_limit_storage = defaultdict(list)
-rate_limit_lock = threading.Lock()
+
+def _shared_rate_limiter():
+    """进程内复用一个限流库连接池。路径可用 RATE_LIMIT_DB_PATH 覆盖。"""
+    global _sqlite_rate_limiter
+    if _sqlite_rate_limiter is None:
+        from integration.rate_limit import SqliteRateLimiter, default_rate_limit_path
+        _sqlite_rate_limiter = SqliteRateLimiter(default_rate_limit_path())
+    return _sqlite_rate_limiter
 
 
 def check_rate_limit(ip):
-    """检查请求频率限制"""
+    """检查请求频率限制。计数写在 SQLite 里，多个 worker 共用同一份。"""
     if not SECURITY_CONFIG['enable_rate_limiting']:
         return True
 
-    current_time = time.time()
-
-    with rate_limit_lock:
-        rate_limit = SECURITY_CONFIG['rate_limit']
-
-        minute_limit = rate_limit['requests_per_minute']
-        hour_limit = rate_limit['requests_per_hour']
-
-        # 只保留最近一小时内的记录
-        recent_requests = [
-            t for t in rate_limit_storage[ip]
-            if current_time - t < 3600
-        ]
-        rate_limit_storage[ip] = recent_requests
-
-        recent_requests_minute = [
-            t for t in recent_requests
-            if current_time - t < 60
-        ]
-
-        if len(recent_requests_minute) >= minute_limit:
-            logger.warning(f"Rate limit exceeded for IP {ip} (per minute)")
-            return False
-
-        # 小时判断也基于已清理的最近一小时窗口，而不是未清理的原始列表
-        if len(recent_requests) >= hour_limit:
-            logger.warning(f"Rate limit exceeded for IP {ip} (per hour)")
-            return False
-
-        rate_limit_storage[ip].append(current_time)
-
-        # 额外清理：整体存储超过 500 个 IP 时，移除空闲 IP
-        if len(rate_limit_storage) > 500:
-            expired = [
-                k for k, v in rate_limit_storage.items()
-                if not v or (current_time - v[-1]) > 7200
-            ]
-            for k in expired:
-                del rate_limit_storage[k]
-
-        return True
+    rate_limit = SECURITY_CONFIG['rate_limit']
+    minute_limit = rate_limit['requests_per_minute']
+    hour_limit = rate_limit['requests_per_hour']
+    try:
+        return _shared_rate_limiter().allow(ip or "unknown", minute_limit, hour_limit)
+    except Exception:
+        logger.exception("限流存储不可用，拒绝本次请求")
+        return False
 
 
 def validate_input(data, max_length=10000):
@@ -266,6 +238,8 @@ def _boot_agent_loop() -> None:
 
 def _should_start_agent_loop() -> bool:
     """debug 重载时只让子进程启动循环，避免父子进程各写一份 SQLite。"""
+    if os.environ.get("ORIENTAL_AGENT_DISABLE_LOOP") == "1":
+        return False
     debug = os.environ.get("DEBUG", "false").strip().lower() in ("1", "true", "yes", "on")
     if debug and os.environ.get("WERKZEUG_RUN_MAIN") != "true":
         return False
@@ -273,7 +247,12 @@ def _should_start_agent_loop() -> bool:
 
 
 def run_async(coro, timeout: float = _AGENT_CALL_TIMEOUT):
-    """把协程提交到智能体循环并等待结果。调用方不要再 asyncio.run。"""
+    """把协程提交到智能体循环并等待结果。调用方不要再 asyncio.run。
+
+    ORIENTAL_AGENT_DISABLE_LOOP=1 时就地跑完协程，给测试用，不另开线程。
+    """
+    if os.environ.get("ORIENTAL_AGENT_DISABLE_LOOP") == "1":
+        return asyncio.run(coro)
     if not _agent_ready.wait(timeout):
         raise TimeoutError("智能体事件循环尚未就绪")
     if _agent_boot_error is not None:
@@ -646,10 +625,13 @@ def desktop_dialog():
 
     is_valid, sanitized_message = validate_input(message, max_length=5000)
     if not is_valid:
-        logger.warning(f"Input validation warning for user {user_id}")
+        return jsonify({
+            'error': 'message 超过长度限制',
+            'error_code': 'INVALID_INPUT',
+        }), 400
 
     try:
-        response = run_async(agent.process(sanitized_message))
+        response = run_async(agent.process(sanitized_message, user_id=user_id))
     except Exception as e:
         logger.error(f"Error processing dialog: {str(e)}", exc_info=True)
         return jsonify({
@@ -704,10 +686,13 @@ def openclaw_webhook():
 
     is_valid, sanitized_message = validate_input(message, max_length=5000)
     if not is_valid:
-        logger.warning(f"Input validation warning for message from {user_id}")
+        return jsonify({
+            'error': 'message 超过长度限制',
+            'error_code': 'INVALID_INPUT',
+        }), 400
 
     try:
-        response = run_async(agent.process(sanitized_message))
+        response = run_async(agent.process(sanitized_message, user_id=user_id))
         reply = response.response_text if response and response.response_text else "处理完成"
     except Exception as e:
         logger.error(f"Error processing message: {str(e)}", exc_info=True)

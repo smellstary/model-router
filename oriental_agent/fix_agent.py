@@ -1,5 +1,13 @@
-"""一次性修复脚本 —— 修复 core/agent.py 的缩进问题"""
-import os, re, sys
+"""一次性修复脚本 —— 已停用。
+
+历史版本会按写死的 Windows 路径改写 core/agent.py。下面先退出，原逻辑保留在文件后部，不再执行。
+"""
+import sys
+
+sys.stderr.write("fix_agent.py 是过期的一次性脚本，已停用，不会改写任何文件。\n")
+raise SystemExit(2)
+
+import os, re
 
 TARGET = r"D:\ai\ai-girlfriend\oriental_agent\core\agent.py"
 

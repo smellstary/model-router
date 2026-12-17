@@ -264,7 +264,7 @@ def openclaw_webhook():
         return jsonify({'error': 'No message'}), 400
     
     try:
-        response = asyncio.run(agent.process(message))
+        response = asyncio.run(agent.process(message, user_id=user_id))
         reply = response.response_text if response else "处理完成"
     except Exception as e:
         reply = f"处理消息时出错: {str(e)}"
@@ -340,11 +340,8 @@ def server_error(e):
 # ==================== 启动 ====================
 
 if __name__ == '__main__':
-    print("=" * 60)
-    print("🧘 东方智慧智能体 API 服务")
-    print("=" * 60)
-    print("📍 本地地址: http://localhost:5000")
-    print("📍 OpenClaw Webhook: http://localhost:5000/webhook/openclaw")
-    print("📍 Hermes接口: http://localhost:5000/hermes/commercial")
-    print("=" * 60)
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    sys.stderr.write(
+        "integration/api_server.py 没有认证，不能再直接启动。\n"
+        "请改用：python integration/api_server_secure.py\n"
+    )
+    raise SystemExit(2)

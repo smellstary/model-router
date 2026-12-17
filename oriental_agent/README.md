@@ -16,11 +16,11 @@ HTTP 进程加载的是 `core.agent.OrientalWisdomAgent`，路由在 `integratio
 
 问候和置信度不足的句子不跑思考、身体和形象，也不写入记忆。商道和预测只处理主意图。没有年度现金流时，投资回复直接说明数据不足，不报一个算完的 ROI。
 
-记忆默认最多 1000 条，检索只看权重和最近访问的前 200 条。衰减在一个事务里更新强度，不改写 `last_accessed`。SQLite 使用 WAL，写操作带 `busy_timeout`。同一句话的预测置信度由问句决定，重复询问结果相同。
+记忆默认最多 1000 条，检索只看权重和最近访问的前 200 条。衰减在一个事务里更新强度，不改写 `last_accessed`。SQLite 使用 WAL，写操作带 `busy_timeout`。同一句话的预测结果由问句决定，重复询问结果相同；回复里把它标成启发式参考分，不写成测算概率。
 
-易经转移计数和记忆写在同一个库里，路径仍是 `MEMORY_DB_PATH`。进程重新打开该库后，转移计数和概率与关闭前一致。
+易经转移计数和记忆写在同一个库里，路径仍是 `MEMORY_DB_PATH`。进程重新打开该库后，转移计数和概率与关闭前一致。`/api/dialog` 会把请求里的 `user_id` 传给 `process`；不传时记为 `anonymous`。检索和回复里的「相关记忆」只使用这个 `user_id` 自己的记录。
 
-多 worker 可以共用这个库：每个进程单独打开连接，内存索引不是跨进程共享的，读之前若修订号变了就从数据库重读。事件循环和队列只在本进程内。不要用 `gunicorn --preload`，否则会把已经启动的循环和连接复进子进程。
+多 worker 可以共用这个库：每个进程单独打开连接，内存索引不是跨进程共享的，读之前若修订号变了就从数据库重读。事件循环和队列只在本进程内。限流计数写在 `data/rate_limit.sqlite`（可用 `RATE_LIMIT_DB_PATH` 改路径），多个 worker 共用同一份。不要用 `gunicorn --preload`，否则会把已经启动的循环和连接复进子进程。
 
 ## 安装
 
@@ -108,7 +108,7 @@ python -m pytest
 
 ### CI
 
-`.github/workflows/ci.yml` 调用 `scripts/ci.sh`：`compileall`、`pytest`，以及 `scripts/health_check.py`（`/health` 返回 200，未带凭据的 `/api/dialog` 返回 401）。本地也可以直接跑：
+`.github/workflows/ci.yml` 在本目录被单独检出时调用 `scripts/ci.sh`：`compileall`、`pytest`，以及 `scripts/health_check.py`（`/health` 返回 200，未带凭据的 `/api/dialog` 返回 401）。放在 monorepo 里时，GitHub 只跑仓库根的 workflow。根目录 `.github/workflows/oriental-agent-ci.yml` 会进入 `oriental_agent/` 再执行同一条 `scripts/ci.sh`，不安装、不运行根目录的 model-router。本地也可以直接跑：
 
 ```bash
 bash scripts/ci.sh
